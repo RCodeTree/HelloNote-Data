@@ -1,0 +1,608 @@
+-- ==========================================
+-- Hello!Note Database Structure — V12（平台初期最后一版）
+-- Version: V12 (evolution of V11)
+-- Database: hello_note
+-- MySQL: 8.0+
+-- Charset: utf8mb4 / utf8mb4_0900_ai_ci
+-- Engine: InnoDB
+-- ==========================================
+--
+-- 【版本演进总览】
+--   V1  (sql/v1/sql_v1.sql)  初始建库：users / notes / tags / note_tags / attachments。
+--   V2  notes 新增 format（markdown / text）。
+--   V3  新增 user_activity（每日活跃度）。
+--   V4  users 新增 bio（个人简介）。
+--   V5  新增 note_comments / note_likes / friendships / conversations / messages（社交三大件）。
+--   V6  friendships 新增 note/privacy/relation_type/closeness；新增 notifications。
+--   V7  friendships 新增 is_pinned（笔友置顶）。
+--   V8  拆分出 friend_settings（每用户每关系一份个人设置）+ 数据迁移。
+--   V9  friendships 新增 request_message（好友申请留言）。
+--   V10 notes 新增 is_public（公开笔记 / 广场）。
+--   V11 users 新增 last_active_at（笔友在线状态）。
+--   V12（本版，平台初期最后一版）仅 users 表变更，两点：
+--       1. users 新增 role VARCHAR(16) NOT NULL DEFAULT 'user'
+--          角色标识：admin = 管理员（开发者）/ user = 普通用户（默认）。
+--          为后续平台更新时的权限管理 / 开发者辨识预留扩展位。
+--       2. 播种开发者账号 rong（role=admin），密码暂不设置（占位，不可登录），
+--          部署后按 doc.md 说明生成真实密码哈希再 UPDATE。
+--     至此仍为 13 张表；V12 不新增表、不改动其它既有表结构。
+--
+-- 【V12 变更说明】
+--   * users 仅新增 1 列 role，普通用户（含既有 demo 等旧数据）回填为 'user'。
+--   * 权限语义：admin 保留给开发者本人（rong）；其余一律 user，无额外权限。
+--   * 密码「先不给」：rong 的 password_hash 写入占位串 '__PENDING__'，
+--     该串不满足 pbkdf2_sha256 格式，登录必然失败；设密码见 v12/doc.md。
+--
+-- 【文件结构】
+--   第一部分：V11 → V12 升级 SQL（活动 SQL，直接在已有 V11 库上执行，幂等）。
+--   第二部分：V12 从零初始化「全部 13 张表 + 初始数据」的完整语句（已注释，
+--             新库使用时整段去掉行首 `-- ` 执行即可，无需再跑 v1~v11）。
+--   第三部分：升级后的验证查询（注释，可选执行）。
+--
+-- 【执行方式】
+--   升级已有库：  mysql -u root -p < sql_v12.sql
+--   从零初始化：  复制第二部分、去掉每行行首的 `-- ` 后执行；
+--                 或按顺序执行 v1 → ... → v11 → v12（v12 只需第一部分）。
+--   说明：第一部分不含 DELIMITER / 存储过程，任何 MySQL 客户端均可整体执行。
+-- ==========================================
+
+
+-- ==========================================
+-- 第一部分：V11 → V12 升级 SQL（在已有 V11 库上执行，幂等）
+-- ==========================================
+
+USE hello_note;
+
+-- ------------------------------------------
+-- 1.1 users 新增 role 列（逐列判断，存在则跳过）
+--     角色标识，用于区分开发者（admin）与普通用户（user），
+--     为后续平台更新时的权限管理预留扩展位。
+-- ------------------------------------------
+SET @has_user_role = (
+    SELECT COUNT(*) FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = 'hello_note'
+      AND TABLE_NAME   = 'users'
+      AND COLUMN_NAME  = 'role'
+);
+SET @sql = IF(
+    @has_user_role = 0,
+    "ALTER TABLE users ADD COLUMN role VARCHAR(16) NOT NULL DEFAULT 'user' COMMENT '角色标识：admin 管理员（开发者）/ user 普通用户（默认）'",
+    "SELECT 'users.role already exists, skip.' AS result"
+);
+PREPARE stmt FROM @sql;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+-- ------------------------------------------
+-- 1.2 播种开发者账号 rong（幂等、非破坏：已存在则不覆盖）
+--     密码暂不设置：password_hash 为占位串 '__PENDING__'，无法登录；
+--     部署后按 v12/doc.md 用后端 hash_password 生成真实哈希再 UPDATE。
+-- ------------------------------------------
+INSERT INTO users (email, password_hash, display_name, username, role, bio, is_active)
+SELECT 'admin@hello-note.local', '__PENDING__', 'Rong', 'rong', 'admin', NULL, TRUE
+WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = 'rong');
+
+
+-- ==========================================
+-- 第一部分结束：V11 → V12 升级完成（role 列 + 开发者账号就绪）
+-- ==========================================
+
+
+-- ==========================================
+-- 第二部分：V12 从零初始化全部表 + 初始数据（仅作参考，已注释）
+-- ==========================================
+-- 说明：以下是 V12 最终结构的全部 13 张表，按外键依赖顺序排列：
+--        1. users          用户（V12 最终结构，含 role）
+--        2. notes          笔记（V2 最终结构，含 format）
+--        3. tags           标签
+--        4. note_tags      笔记-标签关联
+--        5. attachments    附件（预留，未在应用层实现）
+--        6. user_activity  每日活跃度（V3 新增）
+--        7. note_comments  笔记评论（V5 新增）
+--        8. note_likes     笔记点赞（V5 新增）
+--        9. friendships    笔友关系（V5 新增；V6/V7/V8/V9 逐步加列）
+--       10. friend_settings 笔友个人设置（V8 新增）
+--       11. conversations  聊天会话（V5 新增）
+--       12. messages       聊天消息（V5 新增）
+--       13. notifications  通知（V6 新增）
+--       依赖层级：users → notes/tags/friendships/conversations/notifications
+--                 → note_tags/attachments/user_activity/note_comments/note_likes/messages
+--                 → friend_settings（friendships 之后）。
+--       从零建库时整段去掉行首 `-- ` 执行即可；文末「初始数据」含开发者账号 rong。
+--
+-- CREATE DATABASE IF NOT EXISTS hello_note
+--     CHARACTER SET utf8mb4
+--     COLLATE utf8mb4_0900_ai_ci;
+--
+-- USE hello_note;
+--
+--
+-- -- ==========================================
+-- -- 1. users  用户表（V12 最终结构，含 role）
+-- --    V1 建表；V4 新增 bio；V11 新增 last_active_at；V12 新增 role。
+-- --    密码只存 hash，永不存明文。
+-- -- ==========================================
+--
+-- CREATE TABLE users (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '用户 ID（自增主键）',
+--
+--     email VARCHAR(255) NOT NULL COMMENT '邮箱，唯一，可用于登录',
+--     password_hash VARCHAR(255) NOT NULL COMMENT '密码哈希（pbkdf2_sha256），不存明文',
+--     display_name VARCHAR(100) NOT NULL COMMENT '昵称，个人中心可修改',
+--     username VARCHAR(50) NOT NULL COMMENT '用户名，唯一，注册后不可修改',
+--     avatar_url VARCHAR(500) NULL COMMENT '头像地址：emoji / 外链 / 本地 /uploads/avatars/*',
+--     -- V4 新增：个人简介（最大 500 字符，NULL 表示未填写）
+--     bio VARCHAR(500) NULL COMMENT '个人简介',
+--
+--     is_active BOOLEAN NOT NULL DEFAULT TRUE COMMENT '账号启用状态',
+--
+--     -- V12 新增：角色标识，区分开发者（admin）与普通用户（user），便于后续平台更新管理
+--     role VARCHAR(16) NOT NULL DEFAULT 'user' COMMENT '角色标识：admin 管理员（开发者）/ user 普通用户（默认）',
+--
+--     -- V11 新增：最后活跃时间（在线状态）
+--     last_active_at DATETIME NULL COMMENT '最后活跃时间',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+--         ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+--
+--     UNIQUE KEY uk_users_username (username),
+--     UNIQUE KEY uk_users_email (email)
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='用户表';
+--
+--
+-- -- ==========================================
+-- -- 2. notes  笔记表（V2 最终结构，含 format）
+-- --    V1 建表；V2 新增 format 列。
+-- --    硬删除：删除后不保留记录，历史活跃度由 user_activity 独立累计。
+-- -- ==========================================
+--
+-- CREATE TABLE notes (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '笔记 ID',
+--
+--     user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户 ID',
+--
+--     title VARCHAR(255) NOT NULL COMMENT '标题',
+--     content LONGTEXT NOT NULL COMMENT '正文（markdown 或纯文本）',
+--     -- V2 新增：内容格式，markdown 需解析可预览 / text 纯文本
+--     format VARCHAR(16) NOT NULL DEFAULT 'markdown' COMMENT '内容格式：markdown / text',
+--
+--     is_pinned BOOLEAN NOT NULL DEFAULT FALSE COMMENT '是否置顶',
+--
+--     -- V10 新增：公开笔记，默认私密
+--     is_public BOOLEAN NOT NULL DEFAULT FALSE COMMENT '是否公开笔记',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+--         ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+--
+--     KEY idx_notes_user_id (user_id),
+--     KEY idx_notes_created_at (created_at),
+--
+--     CONSTRAINT fk_notes_users
+--         FOREIGN KEY (user_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='笔记表';
+--
+--
+-- -- ==========================================
+-- -- 3. tags  标签表
+-- --    V1 建表，沿用至今；每个用户自己的标签名唯一。
+-- -- ==========================================
+--
+-- CREATE TABLE tags (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '标签 ID',
+--
+--     user_id BIGINT UNSIGNED NOT NULL COMMENT '所属用户 ID',
+--
+--     name VARCHAR(50) NOT NULL COMMENT '标签名（同用户内唯一）',
+--     color VARCHAR(20) NULL COMMENT '标签颜色（如 #9A8052）',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--
+--     UNIQUE KEY uk_tags_user_name (user_id, name),
+--     KEY idx_tags_user_id (user_id),
+--
+--     CONSTRAINT fk_tags_users
+--         FOREIGN KEY (user_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='标签表';
+--
+--
+-- -- ==========================================
+-- -- 4. note_tags  笔记-标签关联表（多对多）
+-- --    V1 建表，沿用至今；联合主键防止重复关联。
+-- -- ==========================================
+--
+-- CREATE TABLE note_tags (
+--     note_id BIGINT UNSIGNED NOT NULL COMMENT '笔记 ID',
+--     tag_id BIGINT UNSIGNED NOT NULL COMMENT '标签 ID',
+--
+--     PRIMARY KEY (note_id, tag_id),
+--
+--     KEY idx_note_tags_tag_id (tag_id),
+--
+--     CONSTRAINT fk_note_tags_notes
+--         FOREIGN KEY (note_id)
+--         REFERENCES notes(id)
+--         ON DELETE CASCADE,
+--
+--     CONSTRAINT fk_note_tags_tags
+--         FOREIGN KEY (tag_id)
+--         REFERENCES tags(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='笔记-标签关联表';
+--
+--
+-- -- ==========================================
+-- -- 5. attachments  附件表
+-- --    V1 建表，沿用至今；storage_key 全局唯一。
+-- --    注意：当前应用层未实现附件功能，此表为预留结构。
+-- -- ==========================================
+--
+-- CREATE TABLE attachments (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '附件 ID',
+--
+--     note_id BIGINT UNSIGNED NOT NULL COMMENT '所属笔记 ID',
+--
+--     original_filename VARCHAR(255) NOT NULL COMMENT '原始文件名',
+--     storage_key VARCHAR(500) NOT NULL COMMENT '存储键（全局唯一）',
+--     storage_provider VARCHAR(30) NOT NULL DEFAULT 'local' COMMENT '存储提供方：local 等',
+--
+--     mime_type VARCHAR(100) NULL COMMENT 'MIME 类型',
+--     size_bytes BIGINT UNSIGNED NOT NULL COMMENT '文件字节数',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--
+--     UNIQUE KEY uk_attachments_storage_key (storage_key),
+--     KEY idx_attachments_note_id (note_id),
+--
+--     CONSTRAINT fk_attachments_notes
+--         FOREIGN KEY (note_id)
+--         REFERENCES notes(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='附件表';
+--
+--
+-- -- ==========================================
+-- -- 6. user_activity  用户每日活跃度（V3 新增）
+-- --    按 (user_id, stat_date) 唯一，写操作时按「业务日」累加。
+-- -- ==========================================
+--
+-- CREATE TABLE user_activity (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '记录 ID',
+--
+--     user_id BIGINT UNSIGNED NOT NULL COMMENT '用户 ID',
+--     stat_date DATE NOT NULL COMMENT '业务日（Asia/Shanghai），后端统一计算',
+--
+--     notes_created INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '当日新增笔记次数',
+--     notes_updated INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '当日修改笔记次数（含置顶切换）',
+--     notes_deleted INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '当日删除笔记次数',
+--     active_seconds INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '当日应用内活跃时长（秒）',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+--         ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+--
+--     UNIQUE KEY uk_user_activity_user_date (user_id, stat_date),
+--     KEY idx_user_activity_date (stat_date),
+--
+--     CONSTRAINT fk_user_activity_users
+--         FOREIGN KEY (user_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='用户每日活跃度（增/改/删点数 + 活跃时长）';
+--
+--
+-- -- ==========================================
+-- -- 7. note_comments  笔记评论表（V5 新增）
+-- --    parent_id 自关联实现楼中楼；NULL 表示顶层评论。
+-- -- ==========================================
+--
+-- CREATE TABLE note_comments (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '评论 ID（自增主键）',
+--
+--     note_id BIGINT UNSIGNED NOT NULL COMMENT '所属笔记 ID',
+--     user_id BIGINT UNSIGNED NOT NULL COMMENT '评论用户 ID',
+--     parent_id BIGINT UNSIGNED NULL COMMENT '父评论 ID（NULL 表示顶层评论）',
+--     content VARCHAR(1000) NOT NULL COMMENT '评论内容（最大 1000 字符）',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+--         ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+--
+--     KEY idx_nc_note (note_id),
+--     KEY idx_nc_user (user_id),
+--     KEY idx_nc_parent (parent_id),
+--
+--     CONSTRAINT fk_nc_notes
+--         FOREIGN KEY (note_id)
+--         REFERENCES notes(id)
+--         ON DELETE CASCADE,
+--
+--     CONSTRAINT fk_nc_users
+--         FOREIGN KEY (user_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE,
+--
+--     CONSTRAINT fk_nc_parent
+--         FOREIGN KEY (parent_id)
+--         REFERENCES note_comments(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='笔记评论表（支持自关联回复）';
+--
+--
+-- -- ==========================================
+-- -- 8. note_likes  笔记点赞表（V5 新增）
+-- --    (note_id,user_id) 联合唯一，保证一人一赞。
+-- -- ==========================================
+--
+-- CREATE TABLE note_likes (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '点赞 ID（自增主键）',
+--
+--     note_id BIGINT UNSIGNED NOT NULL COMMENT '被点赞笔记 ID',
+--     user_id BIGINT UNSIGNED NOT NULL COMMENT '点赞用户 ID',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--
+--     UNIQUE KEY uk_note_like (note_id, user_id),
+--     KEY idx_nl_user (user_id),
+--
+--     CONSTRAINT fk_nl_notes
+--         FOREIGN KEY (note_id)
+--         REFERENCES notes(id)
+--         ON DELETE CASCADE,
+--
+--     CONSTRAINT fk_nl_users
+--         FOREIGN KEY (user_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='笔记点赞表（一人一赞）';
+--
+--
+-- -- ==========================================
+-- -- 9. friendships  笔友关系表（V5 新增；V6 增加 4 列；V7 增加 is_pinned；V8 保留兼容；V9 增加 request_message）
+-- --    requester → addressee；status: pending/accepted。
+-- -- ==========================================
+--
+-- CREATE TABLE friendships (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '关系 ID（自增主键）',
+--
+--     requester_id BIGINT UNSIGNED NOT NULL COMMENT '发起方用户 ID',
+--     addressee_id BIGINT UNSIGNED NOT NULL COMMENT '接收方用户 ID',
+--     status VARCHAR(16) NOT NULL DEFAULT 'pending' COMMENT 'pending/accepted',
+--
+--     -- V6 新增 4 列（V8 保留兼容）
+--     note VARCHAR(100) NULL COMMENT '好友备注',
+--     privacy VARCHAR(16) NOT NULL DEFAULT 'all' COMMENT '隐私设置：all/friends/hidden',
+--     relation_type VARCHAR(32) NOT NULL DEFAULT 'friend' COMMENT '关系类别',
+--     closeness VARCHAR(16) NOT NULL DEFAULT 'friend' COMMENT '关系程度：acquaintance/friend/close/intimate',
+--     -- V7 新增 1 列（V8 保留兼容）
+--     is_pinned BOOLEAN NOT NULL DEFAULT FALSE COMMENT '是否置顶',
+--     -- V9 新增 1 列：好友申请留言（NULL 表示未填写）
+--     request_message VARCHAR(200) NULL COMMENT '好友申请留言',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+--         ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+--
+--     UNIQUE KEY uk_friendship (requester_id, addressee_id),
+--     KEY idx_friend_addressee (addressee_id, status),
+--
+--     CONSTRAINT fk_friend_requester
+--         FOREIGN KEY (requester_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE,
+--
+--     CONSTRAINT fk_friend_addressee
+--         FOREIGN KEY (addressee_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='笔友关系表（pending/accepted；旧设置列保留兼容；含好友申请留言）';
+--
+--
+-- -- ==========================================
+-- -- 10. friend_settings  笔友个人设置表（V8 新增，依赖 friendships + users）
+-- --     每条 friendships 关系对应两行：发起方 / 接收方各自一份设置。
+-- -- ==========================================
+--
+-- CREATE TABLE friend_settings (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '设置记录 ID（自增主键）',
+--
+--     friendship_id BIGINT UNSIGNED NOT NULL COMMENT '笔友关系 id（指向 friendships.id）',
+--     user_id BIGINT UNSIGNED NOT NULL COMMENT '设置所属用户 id（指向 users.id）',
+--
+--     note VARCHAR(100) NULL COMMENT '该用户对此笔友的备注',
+--     privacy VARCHAR(16) NOT NULL DEFAULT 'all' COMMENT '隐私设置：all/friends/hidden',
+--     relation_type VARCHAR(32) NOT NULL DEFAULT 'friend' COMMENT '关系类别',
+--     closeness VARCHAR(16) NOT NULL DEFAULT 'friend' COMMENT '关系程度',
+--     is_pinned BOOLEAN NOT NULL DEFAULT FALSE COMMENT '该用户是否置顶此笔友',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+--         ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+--
+--     UNIQUE KEY uk_fs_pair (friendship_id, user_id),
+--     KEY idx_fs_user (user_id),
+--
+--     CONSTRAINT fk_fs_friendship
+--         FOREIGN KEY (friendship_id)
+--         REFERENCES friendships(id)
+--         ON DELETE CASCADE,
+--
+--     CONSTRAINT fk_fs_user
+--         FOREIGN KEY (user_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='笔友个人设置表（每个用户对每条笔友关系各一份：备注/隐私/关系/置顶）';
+--
+--
+-- -- ==========================================
+-- -- 11. conversations  聊天会话表（V5 新增）
+-- --     user_low_id < user_high_id（后端归一化排序），保证 A-B 唯一。
+-- -- ==========================================
+--
+-- CREATE TABLE conversations (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '会话 ID（自增主键）',
+--
+--     user_low_id BIGINT UNSIGNED NOT NULL COMMENT '较小用户 ID（归一化排序后）',
+--     user_high_id BIGINT UNSIGNED NOT NULL COMMENT '较大用户 ID（归一化排序后）',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+--         ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+--
+--     UNIQUE KEY uk_conversation_pair (user_low_id, user_high_id),
+--     KEY idx_conv_low (user_low_id),
+--     KEY idx_conv_high (user_high_id),
+--
+--     CONSTRAINT fk_conv_low
+--         FOREIGN KEY (user_low_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE,
+--
+--     CONSTRAINT fk_conv_high
+--         FOREIGN KEY (user_high_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='聊天会话表（归一化用户对唯一）';
+--
+--
+-- -- ==========================================
+-- -- 12. messages  聊天消息表（V5 新增，依赖 conversations）
+-- --     归属会话，含已读标记；按 (conversation_id, created_at) 索引便于翻页。
+-- -- ==========================================
+--
+-- CREATE TABLE messages (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '消息 ID（自增主键）',
+--
+--     conversation_id BIGINT UNSIGNED NOT NULL COMMENT '所属会话 ID',
+--     sender_id BIGINT UNSIGNED NOT NULL COMMENT '发送者用户 ID',
+--     content VARCHAR(2000) NOT NULL COMMENT '消息内容（最大 2000 字符）',
+--     is_read BOOLEAN NOT NULL DEFAULT FALSE COMMENT '是否已读',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--
+--     KEY idx_msg_conversation (conversation_id, created_at),
+--     KEY idx_msg_sender (sender_id),
+--
+--     CONSTRAINT fk_msg_conversation
+--         FOREIGN KEY (conversation_id)
+--         REFERENCES conversations(id)
+--         ON DELETE CASCADE,
+--
+--     CONSTRAINT fk_msg_sender
+--         FOREIGN KEY (sender_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='聊天消息表';
+--
+--
+-- -- ==========================================
+-- -- 13. notifications  通知表（V6 新增，依赖 users）
+-- --     统一承载 system/comment/like/friend_request/friend_accept 通知。
+-- -- ==========================================
+--
+-- CREATE TABLE notifications (
+--     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY COMMENT '通知 ID（自增主键）',
+--
+--     user_id BIGINT UNSIGNED NOT NULL COMMENT '接收通知的用户 ID',
+--     type VARCHAR(24) NOT NULL COMMENT '通知类型：system/comment/like/friend_request/friend_accept',
+--     actor_id BIGINT UNSIGNED NULL COMMENT '触发通知的用户 ID（NULL 表示系统）',
+--     content VARCHAR(500) NOT NULL COMMENT '通知内容（最大 500 字符）',
+--     related_id BIGINT UNSIGNED NULL COMMENT '关联业务对象 ID',
+--     is_read BOOLEAN NOT NULL DEFAULT FALSE COMMENT '是否已读',
+--
+--     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+--
+--     KEY idx_notif_user_read (user_id, is_read),
+--     KEY idx_notif_created (created_at),
+--
+--     CONSTRAINT fk_notif_user
+--         FOREIGN KEY (user_id)
+--         REFERENCES users(id)
+--         ON DELETE CASCADE,
+--
+--     CONSTRAINT fk_notif_actor
+--         FOREIGN KEY (actor_id)
+--         REFERENCES users(id)
+--         ON DELETE SET NULL
+-- ) ENGINE=InnoDB
+--   DEFAULT CHARSET=utf8mb4
+--   COLLATE=utf8mb4_0900_ai_ci
+--   COMMENT='通知表（系统/评论/点赞/好友申请/好友接受）';
+--
+--
+-- -- ==========================================
+-- -- 初始数据：开发者账号 rong（role=admin）
+-- -- 密码暂不设置，password_hash 为占位串，部署后按 doc.md 生成真实哈希再 UPDATE。
+-- -- ==========================================
+--
+-- INSERT INTO users (email, password_hash, display_name, username, role, bio, is_active)
+-- SELECT 'admin@hello-note.local', '__PENDING__', 'Rong', 'rong', 'admin', NULL, TRUE
+-- WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = 'rong');
+--
+--
+-- -- ==========================================
+-- -- V12 initialization completed（13 张表 + 开发者账号就绪）
+-- -- ==========================================
+
+
+-- ==========================================
+-- 第三部分：升级后验证查询（注释，可选执行）
+-- ==========================================
+-- -- 3.1 确认 users.role 列（应返回 role / varchar(16) / NO / user）
+-- SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_COMMENT
+-- FROM information_schema.COLUMNS
+-- WHERE TABLE_SCHEMA = 'hello_note'
+--   AND TABLE_NAME = 'users'
+--   AND COLUMN_NAME = 'role';
+--
+-- -- 3.2 确认开发者账号（应返回 1 行，role = admin，password_hash = '__PENDING__'）
+-- SELECT id, username, display_name, role, is_active, password_hash
+-- FROM users
+-- WHERE username = 'rong';
+--
+-- -- 3.3 确认 13 张表齐全（应返回 13 行）
+-- SELECT TABLE_NAME, TABLE_COMMENT
+-- FROM information_schema.TABLES
+-- WHERE TABLE_SCHEMA = DATABASE()
+-- ORDER BY TABLE_NAME;
